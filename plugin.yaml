@@ -1,5 +1,5 @@
 name: kfchow-llm-value-router
-version: "1.0.12"
+version: "1.0.13"
 description: "Per-turn LLM model routing guided by the KFChow value leaderboard. On the first provider call of a turn, a vendor classifier picks a tier on a 4-rung ladder (free / flash / mid / premium) and in live mode rewrites the request model to that tier's rung. Source-agnostic: works from any default model (premium, mid, flash or foreign), moving both up and down its own provider's rungs. Per-request kill switch (v1.0.8): a client can disable routing for its own request with the X-KFC-Router header (or a router body field) — no rewrite, no classifier call, no credit probe, one log row. Fail-open, shadow-by-default."
 author: KFChow
 license: MIT
@@ -14,15 +14,15 @@ config_schema:
   enabled:
     type: bool
     default: true
-    description: "Master switch. When false the middleware returns None immediately. PANEL-WIRED (v1.0.9): the value saved in plugin settings wins over lane2_config.json every turn."
+    description: "Master switch. When false the middleware returns None immediately. PANEL-WIRED (v1.0.13): a saved plugin-settings value wins over lane2_config.json every turn and is mirrored back into that file."
   mode:
     type: str
     default: shadow
-    description: "shadow = decide and log only; live = rewrite the request model. PANEL-WIRED (v1.0.9): the value saved in plugin settings wins over lane2_config.json every turn — this toggle is now the real switch."
+    description: "shadow = decide and log only; live = rewrite the request model. PANEL-WIRED (v1.0.13): a saved plugin-settings value wins over lane2_config.json every turn and is mirrored back into that file — this toggle is the real switch."
   confidence_gate:
     type: float
     default: 0.65
-    description: "Minimum classifier confidence to rewrite the model (free tier). PANEL-WIRED (v1.0.9): the value saved in plugin settings wins over lane2_config.json every turn."
+    description: "Minimum classifier confidence to rewrite the model (free tier). PANEL-WIRED (v1.0.13): a saved plugin-settings value wins over lane2_config.json every turn and is mirrored back into that file."
   feed_url:
     type: str
     default: "https://kfchow.com/llm-value-leaderboard/feed.xml"
@@ -67,6 +67,9 @@ config_schema:
   premium_model:
     type: str
     description: "Flat premium fallback rung (per-provider rungs take precedence)."
+  rungs:
+    type: dict
+    description: "Per-provider ladder as one JSON object, e.g. {\"nous\": {\"free\": \"...\", \"flash\": \"...\", \"mid\": \"...\", \"premium\": \"...\"}}. PANEL-WIRED (v1.0.13): saving REPLACES the whole rungs object in lane2_config.json (mirrored back); an empty value leaves the file untouched. A rewrite never crosses providers."
   escalate_confidence_gate:
     type: float
     default: 0.80

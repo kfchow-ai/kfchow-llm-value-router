@@ -70,11 +70,16 @@ SAFETY CONTRACT (every one of these is enforced in code, not convention)
       reapply path.
     * A rewrite NEVER crosses providers: the rungs are resolved per provider,
       so the model id sent always belongs to the originating provider's API.
-    * Mode is `live` here, and the real switch is the Desktop plugin-settings
-      panel (v1.0.9): `enabled` / `mode` / `confidence_gate` are read from the
-      plugin-settings store every turn and win over this JSON file, which
-      remains the fallback and the owner of everything else (rungs, gates not
-      exposed in the panel, providers).
+    * Mode is `live` here. The Desktop plugin-settings panel is the primary
+      control surface (v1.0.13): every functional key it exposes — enabled,
+      mode, gates, per-tier fallback models, providers, excerpt/credit flags,
+      AND the per-provider `rungs` ladder — is read from the plugin-settings
+      store on EVERY turn (fresh read, no restart needed), wins over this JSON
+      file, and is mirrored BACK into this file (write-through) so the JSON
+      always reflects the panel. Keys the panel has never saved fall through
+      to this JSON, which stays the owner of anything the panel does not expose
+      (`free_default_route_up`, `paid_pool_routine_band`, `parked_rungs`,
+      `ladder_mode`, notes).
     * The llm_execution wrapper calls next_call EXACTLY once per invocation:
       it is the provider call itself. Fail-open covers only OUR code — any
       error from downstream (the provider/next middleware) propagates after
@@ -92,7 +97,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -126,15 +133,44 @@ DEFAULT_SOURCE_MODE = "any"
 # v1.0.11 behaviour (skip before the classifier, log already_free_tier).
 FREE_DEFAULT_ROUTE_UP = True
 
-# PANEL-WIRED SWITCH (v1.0.9). The Desktop plugin-settings panel writes
-# plugins.entries.<id>.settings.<key> into config.yaml — a store the router
-# historically never read, so the panel rendered config_schema defaults and its
-# shadow/live toggle was decorative. These keys are now read from that store on
-# EVERY turn (fresh read, no restart needed) and WIN over lane2_config.json;
-# anything the panel has never saved falls through to lane2_config.json.
+# PANEL-WIRED SWITCH (v1.0.9; broadened v1.0.13). The Desktop plugin-settings
+# panel writes plugins.entries.<id>.settings.<key> into config.yaml — a store the
+# router historically never read, so the panel rendered config_schema defaults
+# and its shadow/live toggle was decorative. From v1.0.13 EVERY functional key
+# the panel exposes is read from that store on EVERY turn (fresh read, no
+# restart needed), WINS over lane2_config.json, and is mirrored BACK into the
+# JSON (write-through) so the two can never drift. Keys the panel has never
+# saved return None from get_config(key, None) and fall through to the JSON.
 # Fail-open: any settings-read error is ignored and the JSON config stands.
-_PANEL_KEYS = ("enabled", "mode", "confidence_gate")
+#
+# Scalar/list panel keys. `rungs` is separate: it is a whole-object editor.
+_PANEL_KEYS = (
+    "enabled",
+    "mode",
+    "confidence_gate",
+    "route_providers",
+    "source_mode",
+    "route_models",
+    "free_model",
+    "flash_gate",
+    "flash_model",
+    "mid_model",
+    "escalate_enabled",
+    "escalate_providers",
+    "escalate_models",
+    "premium_model",
+    "escalate_confidence_gate",
+    "credit_probe",
+    "send_excerpt",
+    "excerpt_chars",
+)
+# Dict-valued panel keys: replaced wholesale when the panel holds a NON-EMPTY
+# dict (an empty dict means "never edited" and must not wipe the JSON ladder).
+_PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
+
+# Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
+__version__ = "1.0.13"
 
 # Same pool semantics as the offline measurement, so live decisions are
 # comparable to the data that justified them.
@@ -267,6 +303,96 @@ def _paid_lane_alive():
     return alive
 
 
+def _read_json(path=None):
+    """Raw lane2_config.json as a dict ({} when missing/corrupt)."""
+    try:
+        with open(path or CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _panel_overlay():
+    """Panel values that were actually SAVED, keyed for the router.
+
+    `ctx.get_config(key, None)` returns None for a key the panel never saved
+    (schema defaults are NOT applied here), so an untouched panel can never
+    overwrite a JSON value. Fail-open: a broken settings read yields {}.
+    """
+    ctx = _PLUGIN_CTX
+    if ctx is None:
+        return {}
+    out = {}
+    for key in _PANEL_KEYS + _PANEL_DICT_KEYS:
+        try:
+            val = ctx.get_config(key, None)
+        except Exception:
+            val = None  # fail-open: a broken settings read changes nothing
+        if val is None:
+            continue
+        if key in _PANEL_DICT_KEYS:
+            # Whole-object editor: an empty dict means "never edited" and must
+            # not wipe the JSON ladder.
+            if isinstance(val, dict) and val:
+                out[key] = val
+            continue
+        out[key] = val
+    return out
+
+
+def _write_json_atomic(data, path=None):
+    """Atomic 0600 write with a timestamped backup of the previous file."""
+    target = path or CONFIG_PATH
+    directory = os.path.dirname(target) or "."
+    os.makedirs(directory, exist_ok=True)
+    if os.path.exists(target):
+        backup = "%s.bak-%s" % (target, time.strftime("%Y%m%d-%H%M%S"))
+        try:
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o600)
+        except Exception:
+            pass  # a failed backup must not block the write
+    fd, tmp = tempfile.mkstemp(prefix=".lane2_config.", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_panel_overlay(overlay):
+    """Write-through: mirror saved panel values into lane2_config.json.
+
+    Runs on every config load (and once at register()) but only rewrites when
+    a mirrored key actually differs, so steady-state turns do no disk writes.
+    Unknown keys and the long `note` fields are preserved (merge, not replace).
+    Never raises into a turn: a sync failure leaves the in-memory overlay
+    working and the JSON untouched.
+    """
+    if not overlay:
+        return
+    try:
+        raw = _read_json()
+        if {k: raw.get(k) for k in overlay} == overlay:
+            return
+        merged = dict(raw)
+        merged.update(overlay)
+        _write_json_atomic(merged)
+        logger.debug("panel sync: wrote %s to %s", sorted(overlay), CONFIG_PATH)
+    except Exception as e:
+        logger.debug("panel sync skipped (fail-open): %s", e)
+
+
 def _load_config():
     cfg = {"enabled": True, "mode": "shadow", "confidence_gate": DEFAULT_GATE,
            "route_providers": ["nous"],
@@ -294,21 +420,12 @@ def _load_config():
            # classified and can route UP on a hard verdict. See
            # FREE_DEFAULT_ROUTE_UP. Absent/false = v1.0.11 skip-first.
            "free_default_route_up": FREE_DEFAULT_ROUTE_UP}
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
-            cfg.update(json.load(fh) or {})
-    except Exception:
-        pass  # missing/corrupt config -> conservative defaults
-    # Panel overlay (v1.0.9): the plugin-settings panel is the real switch.
-    ctx = _PLUGIN_CTX
-    if ctx is not None:
-        for key in _PANEL_KEYS:
-            try:
-                val = ctx.get_config(key, None)
-            except Exception:
-                val = None  # fail-open: a broken settings read changes nothing
-            if val is not None:
-                cfg[key] = val
+    cfg.update(_read_json())
+    # Panel overlay (v1.0.9; full write-through v1.0.13): the plugin-settings
+    # panel is the primary control surface.
+    overlay = _panel_overlay()
+    cfg.update(overlay)
+    _sync_panel_overlay(overlay)
     return cfg
 
 
@@ -1193,6 +1310,9 @@ def register(ctx):
     _PLUGIN_CTX = ctx  # panel-wired switch (v1.0.9): see _PANEL_KEYS
     ctx.register_middleware("llm_request", on_llm_request)
     ctx.register_middleware("llm_execution", on_llm_execution)
+    # v1.0.13: apply (and mirror) saved panel values at load time, so a panel
+    # edit lands in lane2_config.json without waiting for the next turn.
+    _sync_panel_overlay(_panel_overlay())
     try:
         ctx.register_hook("api_request_error", on_api_request_error)
     except Exception:
