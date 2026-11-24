@@ -245,4 +245,4 @@ export function register(ctx) {
   })
 }
 
-export default { id: 'jev-lane2-router', name: 'KFChow LLM Value Router', register }
+export default { id: 'kfchow-llm-value-router', name: 'KFChow LLM Value Router', register }
