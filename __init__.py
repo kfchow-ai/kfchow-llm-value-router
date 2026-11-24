@@ -172,6 +172,87 @@ _PLUGIN_CTX = None
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
 __version__ = "1.0.13"
 
+# PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
+# type, so the plugin publishes its own status string into its settings store
+# (`plugins.entries.<id>.settings.panel_status`); the form renders it like any
+# saved value. Refreshed at most hourly and written only when it changed.
+GITHUB_LATEST_URL = ("https://api.github.com/repos/kfchow-ai/"
+                     "kfchow-llm-value-router/releases/latest")
+_STATUS_TTL_S = 3600
+_STATUS_CACHE = {"at": 0.0, "text": None}
+
+
+def _version_parts(value):
+    text = str(value or "").strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    return [int(n) for n in re.findall(r"\d+", text)]
+
+
+def _compare_versions(a, b):
+    """-1 older, 0 equal, 1 newer; unparsable compares equal."""
+    left, right = _version_parts(a), _version_parts(b)
+    for i in range(max(len(left), len(right))):
+        x = left[i] if i < len(left) else 0
+        y = right[i] if i < len(right) else 0
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+def _latest_github_tag():
+    """Latest release tag from GitHub; None on any failure (offline/limited)."""
+    try:
+        req = urllib.request.Request(
+            GITHUB_LATEST_URL,
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "kfchow-llm-value-router"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read())
+        tag = str(data.get("tag_name") or "").strip()
+        return tag or None
+    except Exception:
+        return None
+
+
+def _panel_status_text():
+    now = time.monotonic()
+    cached = _STATUS_CACHE["text"]
+    if cached is not None and (now - _STATUS_CACHE["at"]) < _STATUS_TTL_S:
+        return cached
+    tag = _latest_github_tag()
+    if tag:
+        cmp = _compare_versions(__version__, tag.lstrip("v"))
+        state = ("up to date" if cmp == 0
+                 else ("local build ahead of GitHub" if cmp > 0
+                       else "update available on GitHub"))
+        text = "v%s deployed · latest %s on GitHub · %s" % (__version__, tag, state)
+    else:
+        text = ("v%s deployed · latest on GitHub unknown (offline)"
+                % __version__)
+    _STATUS_CACHE["at"] = now
+    _STATUS_CACHE["text"] = text
+    return text
+
+
+def _publish_panel_status():
+    """Write the status line into the panel's settings store (never raises)."""
+    ctx = _PLUGIN_CTX
+    if ctx is None:
+        return
+    try:
+        text = _panel_status_text()
+        try:
+            if ctx.get_config("panel_status", None) != text:
+                ctx.set_config("panel_status", text)
+                logger.info("panel status published: %s", text)
+            else:
+                logger.debug("panel status unchanged: %s", text)
+        except Exception as e:
+            logger.warning("panel status write failed: %s", e)
+    except Exception as e:
+        logger.warning("panel status build failed: %s", e)
+
 # Same pool semantics as the offline measurement, so live decisions are
 # comparable to the data that justified them.
 POOL_CRITERIA = {
@@ -426,6 +507,7 @@ def _load_config():
     overlay = _panel_overlay()
     cfg.update(overlay)
     _sync_panel_overlay(overlay)
+    _publish_panel_status()
     return cfg
 
 
@@ -1313,6 +1395,7 @@ def register(ctx):
     # v1.0.13: apply (and mirror) saved panel values at load time, so a panel
     # edit lands in lane2_config.json without waiting for the next turn.
     _sync_panel_overlay(_panel_overlay())
+    _publish_panel_status()
     try:
         ctx.register_hook("api_request_error", on_api_request_error)
     except Exception:
