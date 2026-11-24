@@ -179,7 +179,7 @@ __version__ = "1.0.13"
 GITHUB_LATEST_URL = ("https://api.github.com/repos/kfchow-ai/"
                      "kfchow-llm-value-router/releases/latest")
 _STATUS_TTL_S = 3600
-_STATUS_CACHE = {"at": 0.0, "text": None}
+_STATUS_CACHE = {"at": 0.0, "payload": None}
 
 
 def _version_parts(value):
@@ -215,9 +215,10 @@ def _latest_github_tag():
         return None
 
 
-def _panel_status_text():
+def _panel_status_payload():
+    """Dict published into the panel's Version-status field (hourly, cached)."""
     now = time.monotonic()
-    cached = _STATUS_CACHE["text"]
+    cached = _STATUS_CACHE["payload"]
     if cached is not None and (now - _STATUS_CACHE["at"]) < _STATUS_TTL_S:
         return cached
     tag = _latest_github_tag()
@@ -226,28 +227,36 @@ def _panel_status_text():
         state = ("up to date" if cmp == 0
                  else ("local build ahead of GitHub" if cmp > 0
                        else "update available on GitHub"))
-        text = "v%s deployed · latest %s on GitHub · %s" % (__version__, tag, state)
     else:
-        text = ("v%s deployed · latest on GitHub unknown (offline)"
-                % __version__)
+        tag = None
+        state = "latest unknown (offline)"
+    payload = {"deployed": "v%s" % __version__,
+               "latest_github": tag,
+               "state": state}
     _STATUS_CACHE["at"] = now
-    _STATUS_CACHE["text"] = text
-    return text
+    _STATUS_CACHE["payload"] = payload
+    return payload
+
+
+def _panel_status_line(payload):
+    tag = (payload or {}).get("latest_github") or "unknown"
+    return "%s deployed · latest %s on GitHub · %s" % (
+        (payload or {}).get("deployed"), tag, (payload or {}).get("state"))
 
 
 def _publish_panel_status():
-    """Write the status line into the panel's settings store (never raises)."""
+    """Write the status block into the panel's settings store (never raises)."""
     ctx = _PLUGIN_CTX
     if ctx is None:
         return
     try:
-        text = _panel_status_text()
+        payload = _panel_status_payload()
         try:
-            if ctx.get_config("panel_status", None) != text:
-                ctx.set_config("panel_status", text)
-                logger.info("panel status published: %s", text)
+            if ctx.get_config("panel_status", None) != payload:
+                ctx.set_config("panel_status", payload)
+                logger.info("panel status published: %s", _panel_status_line(payload))
             else:
-                logger.debug("panel status unchanged: %s", text)
+                logger.debug("panel status unchanged: %s", _panel_status_line(payload))
         except Exception as e:
             logger.warning("panel status write failed: %s", e)
     except Exception as e:

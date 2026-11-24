@@ -190,20 +190,23 @@ def test_compare_versions():
     assert pl._compare_versions("", "") == 0
 
 
-def test_status_text_reports_deployed_and_latest(monkeypatch):
+def test_status_payload_reports_deployed_and_latest(monkeypatch):
     monkeypatch.setattr(pl, "_latest_github_tag", lambda: "v1.0.12")
-    pl._STATUS_CACHE["text"] = None
+    pl._STATUS_CACHE["payload"] = None
     pl._STATUS_CACHE["at"] = 0.0
-    text = pl._panel_status_text()
-    assert pl.__version__ in text and "v1.0.12" in text
-    assert "ahead" in text          # local 1.0.13 > GitHub 1.0.12
+    payload = pl._panel_status_payload()
+    assert payload["deployed"] == "v%s" % pl.__version__
+    assert payload["latest_github"] == "v1.0.12"
+    assert "ahead" in payload["state"]      # local 1.0.13 > GitHub 1.0.12
 
 
-def test_status_text_offline_is_explicit(monkeypatch):
+def test_status_payload_offline_is_explicit(monkeypatch):
     monkeypatch.setattr(pl, "_latest_github_tag", lambda: None)
-    pl._STATUS_CACHE["text"] = None
+    pl._STATUS_CACHE["payload"] = None
     pl._STATUS_CACHE["at"] = 0.0
-    assert "unknown" in pl._panel_status_text()
+    payload = pl._panel_status_payload()
+    assert payload["latest_github"] is None
+    assert "unknown" in payload["state"]
 
 
 def test_publish_writes_only_on_change(monkeypatch):
@@ -217,11 +220,12 @@ def test_publish_writes_only_on_change(monkeypatch):
     ctx = Ctx({})
     monkeypatch.setattr(pl, "_PLUGIN_CTX", ctx)
     monkeypatch.setattr(pl, "_latest_github_tag", lambda: "v1.0.12")
-    pl._STATUS_CACHE["text"] = None
+    pl._STATUS_CACHE["payload"] = None
     pl._STATUS_CACHE["at"] = 0.0
     pl._publish_panel_status()
     pl._publish_panel_status()      # cached, already stored -> no second write
     assert len(writes) == 1 and writes[0][0] == "panel_status"
+    assert writes[0][1]["deployed"] == "v%s" % pl.__version__
 
 
 def test_publish_tolerates_host_without_writer(monkeypatch):
@@ -230,6 +234,6 @@ def test_publish_tolerates_host_without_writer(monkeypatch):
     pl._publish_panel_status()      # must not raise
 
 
-def test_manifest_declares_panel_status():
+def test_manifest_declares_panel_status_as_dict():
     text = open(os.path.join(_REPO, "plugin.yaml"), encoding="utf-8").read()
-    assert re.search(r"^  panel_status:\n    type: str", text, re.M)
+    assert re.search(r"^  panel_status:\n    type: dict", text, re.M)

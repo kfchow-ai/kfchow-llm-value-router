@@ -91,6 +91,6 @@ config_schema:
     default: 10
     description: "Vendor classify timeout in seconds; on timeout the turn proceeds unchanged (fail-open)."
   panel_status:
-    type: str
+    type: dict
     label: "Version status"
-    description: "READ-ONLY: written by the plugin itself. Shows the deployed version beside the latest GitHub release; refreshed at most hourly. Do not edit (the plugin overwrites it)."
+    description: "READ-ONLY: written by the plugin itself. Shows the deployed version beside the latest GitHub release; refreshed at most hourly. Do not edit (the plugin overwrites it). Rendered as a wrapping JSON block because the form's plain-text fields are single-line."
