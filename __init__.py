@@ -110,6 +110,14 @@ logger = logging.getLogger(__name__)
 _HERMES_HOME = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 CONFIG_PATH = os.path.join(_HERMES_HOME, "jev", "lane2_config.json")
 LOG_PATH = os.path.join(_HERMES_HOME, "jev", "lane2-live.jsonl")
+# GATE PROPOSAL (v1.0.14). `confidence_gate` is a static number, so every turn
+# is judged against the same threshold however the traffic mix moves — an
+# identical `gate` on every decision row is the tell that the adaptive half is
+# inert. The AAII band resolver proposes MODEL IDS per tier, never a threshold,
+# so it cannot supply one. kfc-router-gate-propose.py derives a candidate gate
+# from the observed confidence distribution and writes it here; this plugin
+# only REPORTS it (`gate_proposed`) and never routes with it.
+GATE_SHADOW_PATH = os.path.join(_HERMES_HOME, "jev", "router_gate_shadow.json")
 ROUTING_QUESTION_ID = "routing_tier"
 JEV_TIMEOUT_S = 10          # keep well under a turn's own latency budget
 DEFAULT_GATE = 0.80
@@ -170,7 +178,7 @@ _PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
 
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
-__version__ = "1.0.13"
+__version__ = "1.0.15"
 
 # PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
 # type, so the plugin publishes its own status string into its settings store
@@ -520,6 +528,26 @@ def _load_config():
     return cfg
 
 
+def _proposed_gate(static_gate):
+    """(proposed_gate, source) for the decision row.
+
+    Reports what the measured traffic mix would justify, WITHOUT changing what
+    this turn is judged against. Falls back to the static gate (source
+    "static") when no proposal file exists or it is malformed — a missing
+    proposal must never make a decision row look adaptive when it is not.
+    """
+    try:
+        with open(GATE_SHADOW_PATH, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        value = doc.get("proposed_gate")
+        gate = float(value)
+        if 0.0 <= gate <= 1.0 and gate != float("nan"):
+            return gate, str(doc.get("source") or GATE_SHADOW_PATH)
+    except Exception:
+        pass
+    return float(static_gate), "static"
+
+
 def _rung(cfg, provider, key, fallback_key):
     """Per-provider rung with a flat-key fallback. Keeps a rewrite same-provider."""
     rungs = cfg.get("rungs") or {}
@@ -728,6 +756,65 @@ def _session_override(session_id):
         return ent["model"]
 
 
+_NOUS_URL_HINT = "nousresearch.com"
+
+
+def _provider_for_model(cfg, model):
+    """The single provider whose rung table lists ``model`` — else None.
+
+    Only consulted when the host reported NO base_url, so the model id is the
+    only evidence available. An ambiguous match (two providers listing the same
+    id) returns None: guessing would rewrite a request onto a rung its endpoint
+    cannot serve, and a rewrite must never cross providers.
+    """
+    if not model or not isinstance(cfg, dict):
+        return None
+    hits = set()
+    for prov, entry in (cfg.get("rungs") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        ids = []
+        for key in ("free", "flash", "mid", "premium"):
+            val = entry.get(key)
+            ids.extend(val if isinstance(val, list) else [val])
+        for key in ("free_alts", "flash_alts", "mid_alts", "premium_alts"):
+            ids.extend(entry.get(key) or [])
+        if any(isinstance(x, str) and _same_model(x, model) for x in ids):
+            hits.add(prov)
+    return hits.pop() if len(hits) == 1 else None
+
+
+def _canon_provider(provider, base_url="", model="", cfg=None):
+    """Canonicalise the host's provider name for route/escalate matching.
+
+    2026-11-27: the host reports the CONFIG provider name, so a fleet running
+    ``model.provider: custom:nous`` arrives as ``custom`` — the same value
+    custom:mtplx / custom:openrouter turns report. ``route_providers: [nous]``
+    therefore matched NOTHING and the router went silently inert across the
+    default lane while the panel still read live. The base_url is unambiguous
+    (only the nous lane points at nousresearch.com), so map on it whenever the
+    reported name is the unhelpful ``custom`` form.
+
+    2026-11-30 (Marc): if there is NO base_url at all there is nothing to match
+    on, and the turn is rejected before the classifier — 1,036 of 1,055 ungated
+    turns in one measured week. Fall back to the model id: when exactly one
+    provider's rung table lists it, that is the provider. Deliberately narrow —
+    a non-empty base_url that is not nous (a proxy, a local server) still does
+    NOT map, because the model id alone does not prove the endpoint.
+    """
+    p = (provider or "").strip()
+    head = p.split(":", 1)[0]
+    url = str(base_url or "").strip().lower()
+    if head in ("", "custom"):
+        if _NOUS_URL_HINT in url:
+            return "nous"
+        if not url:
+            inferred = _provider_for_model(cfg, model)
+            if inferred:
+                return inferred
+    return p
+
+
 def on_api_request_error(**kwargs):
     """api_request_error hook (v1.0.12): never stop the turn on a 401/404/429.
 
@@ -743,10 +830,11 @@ def on_api_request_error(**kwargs):
             return
         request = ((kwargs.get("api_kwargs") or {}).get("body")) or {}
         model = str(request.get("model") or "")
-        provider = str(kwargs.get("provider") or "")
         if not model:
             return
         cfg = _load_config()
+        provider = _canon_provider(str(kwargs.get("provider") or ""), kwargs.get("base_url"),
+                                   model=model, cfg=cfg)
         rung_models = {k: _rung(cfg, provider, k, k + "_model") for k in _ERROR_RUNGS}
         # Which rung failed? Match by id, else fall back to "below free".
         idx = 0
@@ -790,8 +878,9 @@ def on_llm_request(**kwargs):
             return None
 
         request = kwargs.get("request") or {}
-        provider = str(kwargs.get("provider") or "")
         model = str(kwargs.get("model") or request.get("model") or "")
+        provider = _canon_provider(str(kwargs.get("provider") or ""), kwargs.get("base_url"),
+                                   model=model, cfg=cfg)
         turn_id = str(kwargs.get("turn_id") or "")
         session_id = str(kwargs.get("session_id") or "")
         api_call_count = kwargs.get("api_call_count")
@@ -990,6 +1079,10 @@ def on_llm_request(**kwargs):
         pool, confidence = _classify(feats, cfg)
 
         gate = float(cfg.get("confidence_gate", DEFAULT_GATE))
+        # v1.0.14: report the measured proposal beside the gate that was
+        # actually applied, so the two can be compared per turn. Reporting
+        # only — `gate` above stays the routing threshold.
+        gate_proposed, gate_proposed_source = _proposed_gate(gate)
         free_model = _rung(cfg, provider, "free", "free_model")
         mode = str(cfg.get("mode", "shadow")).lower()
 
@@ -1128,6 +1221,8 @@ def on_llm_request(**kwargs):
               "session_id": session_id,
               "provider": provider, "model": model, "pool": pool,
               "confidence": confidence, "gate": gate, "eligible": eligible,
+              "gate_proposed": gate_proposed,
+              "gate_proposed_source": gate_proposed_source,
               "mode": mode,
               "applied": bool((eligible or flash_eligible or mid_eligible)
                               and mode == "live"),
@@ -1248,8 +1343,9 @@ def on_llm_execution(request=None, next_call=None, **context):
         # downstream the genuinely untouched original (addendum allows
         # "the request dict (or a modified copy)").
         req = dict(request) if isinstance(request, dict) else {}
-        provider = str(context.get("provider") or "")
         model = str(context.get("model") or req.get("model") or "")
+        provider = _canon_provider(str(context.get("provider") or ""), context.get("base_url"),
+                                   model=model, cfg=cfg)
         turn_id = str(context.get("turn_id") or "")
         session_id = str(context.get("session_id") or "")
         api_call_count = context.get("api_call_count")
