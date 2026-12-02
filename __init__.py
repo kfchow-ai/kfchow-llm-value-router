@@ -118,6 +118,12 @@ LOG_PATH = os.path.join(_HERMES_HOME, "jev", "lane2-live.jsonl")
 # from the observed confidence distribution and writes it here; this plugin
 # only REPORTS it (`gate_proposed`) and never routes with it.
 GATE_SHADOW_PATH = os.path.join(_HERMES_HOME, "jev", "router_gate_shadow.json")
+# FREE SLOT (v1.0.16). The free rung is a slot, not a permanent tier: it only
+# earns its place when a free model clears a quality bar. kfc-router-free-slot.py
+# writes the verdict here; when it says "collapsed" the rung aliases flash and
+# every decision row says so, instead of silently pretending four rungs exist
+# when three of them are one model.
+FREE_SLOT_PATH = os.path.join(_HERMES_HOME, "jev", "free_slot.json")
 ROUTING_QUESTION_ID = "routing_tier"
 JEV_TIMEOUT_S = 10          # keep well under a turn's own latency budget
 DEFAULT_GATE = 0.80
@@ -178,7 +184,7 @@ _PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
 
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
-__version__ = "1.0.15"
+__version__ = "1.0.16"
 
 # PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
 # type, so the plugin publishes its own status string into its settings store
@@ -525,6 +531,12 @@ def _load_config():
     cfg.update(overlay)
     _sync_panel_overlay(overlay)
     _publish_panel_status()
+    # FREE SLOT (v1.0.16): resolved here, not inside the routing path, so the
+    # slot verdict travels with the config that _load_config returns. A caller
+    # (or a test) that supplies its own config therefore gets its own rung,
+    # and a stale ~/.hermes/jev/free_slot.json can never override it.
+    mode, model = _read_free_slot()
+    cfg["_free_slot_mode"], cfg["_free_slot_model"] = mode, model
     return cfg
 
 
@@ -546,6 +558,39 @@ def _proposed_gate(static_gate):
     except Exception:
         pass
     return float(static_gate), "static"
+
+
+def _read_free_slot():
+    """(mode, model) from the free-slot verdict file, else ("config", "").
+
+    Best-effort and never raises: a missing or corrupt file must degrade to the
+    configured rung, not to a guessed promotion.
+    """
+    try:
+        with open(FREE_SLOT_PATH, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        mode = str(doc.get("mode") or "").lower()
+        model = str(doc.get("model") or "")
+        if mode in ("pinned", "collapsed") and model:
+            return mode, model
+    except Exception:
+        pass
+    return "config", ""
+
+
+def _free_rung(cfg, provider):
+    """(model, mode) for the free rung.
+
+    mode is "pinned" when a measured free model qualifies, "collapsed" when the
+    free rung is only aliasing flash, and "config" when the config carries no
+    slot verdict.
+    """
+    configured = _rung(cfg, provider, "free", "free_model")
+    mode = str(cfg.get("_free_slot_mode") or "config").lower()
+    model = str(cfg.get("_free_slot_model") or "")
+    if mode in ("pinned", "collapsed") and model:
+        return model, mode
+    return configured, "config"
 
 
 def _rung(cfg, provider, key, fallback_key):
@@ -1083,7 +1128,7 @@ def on_llm_request(**kwargs):
         # actually applied, so the two can be compared per turn. Reporting
         # only — `gate` above stays the routing threshold.
         gate_proposed, gate_proposed_source = _proposed_gate(gate)
-        free_model = _rung(cfg, provider, "free", "free_model")
+        free_model, free_mode = _free_rung(cfg, provider)
         mode = str(cfg.get("mode", "shadow")).lower()
 
         # ---- FLASH TIER (v1.0.6, the 4-tier ladder) -----------------------
@@ -1223,6 +1268,7 @@ def on_llm_request(**kwargs):
               "confidence": confidence, "gate": gate, "eligible": eligible,
               "gate_proposed": gate_proposed,
               "gate_proposed_source": gate_proposed_source,
+              "free_mode": free_mode,
               "mode": mode,
               "applied": bool((eligible or flash_eligible or mid_eligible)
                               and mode == "live"),
