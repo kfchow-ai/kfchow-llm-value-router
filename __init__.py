@@ -184,7 +184,7 @@ _PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
 
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
-__version__ = "1.0.16"
+__version__ = "1.0.17"
 
 # PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
 # type, so the plugin publishes its own status string into its settings store
@@ -853,7 +853,20 @@ def _canon_provider(provider, base_url="", model="", cfg=None):
     if head in ("", "custom"):
         if _NOUS_URL_HINT in url:
             return "nous"
-        if not url:
+        # `custom:<x>` where <x> names a provider we hold rungs for: the host
+        # resolves that spelling to the built-in provider (agent internals use
+        # removeprefix("custom:")), so with no contradicting base_url the rung
+        # table for <x> is the right one. Without this, `custom:nous` matched
+        # nothing and the turn was skipped before the classifier.
+        if ":" in p:
+            suffix = p.split(":", 1)[1].strip()
+            if suffix and suffix in (cfg.get("rungs") or {}) and not url:
+                return suffix
+        # Model-based inference only when the label carries NO information —
+        # bare `custom` / empty. An explicit `custom:<name>` names a provider,
+        # so inferring over it would discard evidence (and route opencode-go
+        # traffic onto a nous rung).
+        if not url and ":" not in p:
             inferred = _provider_for_model(cfg, model)
             if inferred:
                 return inferred
