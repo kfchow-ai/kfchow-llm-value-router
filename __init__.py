@@ -184,7 +184,7 @@ _PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
 
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
-__version__ = "1.0.17"
+__version__ = "1.0.18"
 
 # PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
 # type, so the plugin publishes its own status string into its settings store
@@ -802,6 +802,13 @@ def _session_override(session_id):
 
 
 _NOUS_URL_HINT = "nousresearch.com"
+# OpenCode Go's endpoint (providers.opencode-go base_url). The desktop app reaches
+# it through the bare `custom` billing class, so the provider label alone never
+# says "opencode-go"; the host is unambiguous. Mapping it keeps those rows
+# attributable (provider=opencode-go, skipped as a parked provider) instead of an
+# unexplained `custom` bucket. No routing change: opencode-go is not in
+# route_providers (D2, out of router scope).
+_OPENCODE_GO_URL_HINT = "opencode.ai/zen/go"
 
 
 def _provider_for_model(cfg, model):
@@ -853,6 +860,8 @@ def _canon_provider(provider, base_url="", model="", cfg=None):
     if head in ("", "custom"):
         if _NOUS_URL_HINT in url:
             return "nous"
+        if _OPENCODE_GO_URL_HINT in url:
+            return "opencode-go"
         # `custom:<x>` where <x> names a provider we hold rungs for: the host
         # resolves that spelling to the built-in provider (agent internals use
         # removeprefix("custom:")), so with no contradicting base_url the rung
