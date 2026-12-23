@@ -45,23 +45,47 @@ def ok_response(payload):
 
 # ---------------------------------------------------------------- key loading
 
-def test_load_api_key_skips_comment_lines(tmp_path):
-    p = tmp_path / "creds"
-    p.write_text("SK-TEST-123\n# this is a comment\n")
-    assert jc.load_api_key(str(p), env_var="JEVI_API_KEY_UNUSED_BY_TEST") == "SK-TEST-123"
+def test_load_api_key_uses_secret_scope(monkeypatch):
+    """Catalog rule 11: the Hermes secret scope resolves the key by name."""
+    import sys
+    import types
+    monkeypatch.delenv("JEVI_API_KEY", raising=False)
+    scope = types.ModuleType("agent.secret_scope")
+    scope.get_secret = lambda name: "scope-key"
+    agent = types.ModuleType("agent")
+    agent.secret_scope = scope
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", scope)
+    assert jc.load_api_key() == "scope-key"
 
 
-def test_load_api_key_env_first(monkeypatch):
-    """ENV-FIRST contract: JEVI_API_KEY in the process env wins over the file."""
+def test_load_api_key_env_fallback_without_scope_module(monkeypatch):
+    """Standalone runs (no agent module): the process env is the fallback."""
+    import sys
     monkeypatch.setenv("JEVI_API_KEY", "env-key-wins")
+    monkeypatch.setitem(sys.modules, "agent", None)  # blocks `import agent`
     assert jc.load_api_key() == "env-key-wins"
 
 
 def test_load_api_key_missing_raises(monkeypatch):
+    import sys
     monkeypatch.delenv("JEVI_API_KEY", raising=False)
-    monkeypatch.setenv("HERMES_HOME", "/nonexistent/hermes-home")
+    monkeypatch.setitem(sys.modules, "agent", None)
     with pytest.raises(jc.JevError):
-        jc.load_api_key("/nonexistent/creds/path")
+        jc.load_api_key()
+
+
+def test_load_api_key_never_reads_creds_file(monkeypatch, tmp_path):
+    """Catalog rule 11 regression: a creds file on disk is never consulted."""
+    import sys
+    creds = tmp_path / "hermes-home" / "secrets" / "jev.creds"
+    creds.parent.mkdir(parents=True)
+    creds.write_text("SK-FILE-KEY\n")
+    monkeypatch.setenv("HERMES_HOME", str(creds.parent.parent))
+    monkeypatch.delenv("JEVI_API_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "agent", None)
+    with pytest.raises(jc.JevError):
+        jc.load_api_key()
 
 
 # ---------------------------------------------------------------- fixed schema

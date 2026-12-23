@@ -15,9 +15,9 @@ This is a small, dependency-free client. Design rules enforced here:
   forward-compat); missing or wrongly-typed required fields are rejected.
 - Cost meter: PROVIDER-COUNTED usage tokens only; $ = input_tokens x
   $0.042/Mtok (output tokens free). Never estimated.
-- Auth: Bearer-auth key resolved ENV-FIRST from the JEVI_API_KEY environment
-  variable; falls back to a 0600 perms creds file. The key value never
-  leaves this module and is never logged.
+- Auth: Bearer-auth key resolved through Hermes' profile secret scope
+  (agent.secret_scope.get_secret); os.environ fallback on cores without that
+  module. The key value never leaves this module and is never logged.
 
 Stdlib only (urllib.request). Python 3.9+.
 """
@@ -67,39 +67,26 @@ class JevTransientError(JevError):
 
 # --------------------------------------------------------------------------- auth
 
-def load_api_key(path=None, env_var="JEVI_API_KEY"):
-    """Resolve the API key, ENV FIRST.
+def load_api_key(env_var="JEVI_API_KEY"):
+    """Resolve the API key through Hermes' profile-scoped secret scope.
 
-    1. os.environ[env_var] (JEVI_API_KEY) — Hermes loads ~/.hermes/.env into the
-       process environment at startup, and any CI/exported variable works too.
-    2. Fallback: the 0600 perms creds file (line 1 = key; '#' lines are comments).
-    The key value never leaves this module and is never logged.
+    Catalog rule 11: credentials come through Hermes, never from files.
+    agent.secret_scope.get_secret(NAME) honours the active profile and falls
+    through to the process environment on single-profile cores (Hermes loads
+    ~/.hermes/.env into the process environment at startup); a core without
+    that module — a standalone script run — reads os.environ. The key value
+    never leaves this module and is never logged.
     """
-    from_env = os.environ.get(env_var)
-    if from_env and from_env.strip():
-        return from_env.strip()
-    path = path or os.path.join(
-        os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
-        "secrets", "jev.creds")
+    key = None
     try:
-        fh = open(path, "r", encoding="utf-8")
-    except OSError as exc:
-        raise JevError(
-            "no API key: set %s or provide a creds file at %s (%s)"
-            % (env_var, path, exc.__class__.__name__))
-    with fh:
-        for line in fh:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                return stripped
-    raise JevError("no API key line found in creds file")
-
-
-def creds_path():
-    """Default creds-file path (Hermes-home aware)."""
-    return os.path.join(
-        os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
-        "secrets", "jev.creds")
+        from agent import secret_scope
+        key = secret_scope.get_secret(env_var)
+    except ImportError:
+        key = os.environ.get(env_var)
+    if key and key.strip():
+        return key.strip()
+    raise JevError(
+        "no API key: set %s in your Hermes profile (.env / secret scope)" % env_var)
 
 
 # --------------------------------------------------------------------------- transport

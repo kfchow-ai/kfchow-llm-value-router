@@ -2,19 +2,80 @@
 
 ![kfchow-llm-value-router: per-turn LLM model routing for Hermes Agent](assets/hero.png)
 
-[![DOI](assets/doi-badge.svg)](https://doi.org/10.5281/zenodo.23186874)
+[![DOI](assets/doi-badge.svg)](https://doi.org/10.5281/zenodo.23186873)
 
-> **Cite:** KFChow AI Lab (2026). *kfchow-llm-value-router: Jev-driven per-turn model routing for Hermes Agent, resolved from the KFChow AI Lab value leaderboard.* Zenodo. https://doi.org/10.5281/zenodo.23186874
+> **Cite:** KFChow AI Lab (2026). *kfchow-llm-value-router: Jev-driven per-turn model routing for Hermes Agent, resolved from the KFChow AI Lab value leaderboard.* Zenodo. https://doi.org/10.5281/zenodo.23186873
 
-**Powered by the KFChow AI Lab value leaderboard (https://kfchow.com/llm)**
+Zenodo archives this project under the concept DOI
+[10.5281/zenodo.23186873](https://doi.org/10.5281/zenodo.23186873). Archived
+versions to date run from v1.0.3 (MIT) to
+[v1.0.12](https://doi.org/10.5281/zenodo.24303761); the v1.0.19 deposit
+(MITNC-1.0) follows the GitHub release.
 
-A Hermes plugin that routes each turn to the cheapest model that is *good
-enough* for it — and can escalate the hard turns to a premium rung — with a
-strict fail-open contract: if anything goes wrong, the request proceeds
-byte-identical. Ships in **shadow mode**: it observes and logs decisions until
-you deliberately flip it to live.
+The [KFChow AI Lab value leaderboard](https://kfchow.com/llm-value-leaderboard/?utm_source=github&utm_medium=readme&utm_campaign=router_to_llm)
+is the ranking source for the resolver.
 
-Developer: KFChow <hotline@kfchow.com> · License: MIT
+A Hermes plugin that classifies eligible turns and chooses a configured model
+on the originating provider's ladder. It starts in **shadow mode**; live mode
+requires an explicit configuration change.
+
+Live on KFChow's gateway since 2026-11-16.
+
+Developer: KFChow <hotline@kfchow.com>. Licensed under
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE); earlier archived versions were MIT
+(see [License](#license) below).
+
+## Install
+
+```bash
+hermes plugins install kfchow-llm-value-router
+```
+
+The catalogue currently installs v1.0.6. Installing does not by itself configure
+the classifier or switch on live routing; see [Install (plugin)](#install-plugin).
+
+## Architecture
+
+```text
+Turn
+  -> TypeSafe Jev System One classifier (eligible turns, once per turn)
+  -> provider's configured ladder: free / flash / mid / premium
+  -> credit probe for eligible premium escalation (fail-closed)
+  -> on 401 / 404 / 429: host retry; router error hook, where supported
+  -> failover: any routing error, timeout or missing rung leaves the
+     original request unchanged (fail-open)
+```
+
+The supplied resolver derives candidate rungs from the leaderboard. An operator
+must configure the rungs; the plugin does not automatically install the feed's
+choices. Routing errors leave the original request available to the host. The
+error-hook path is host-dependent; see the safety note below before using it.
+
+## Telemetry report template
+
+No production figures are published here. A report should contain aggregates
+only, with both pools and the same recorded window:
+
+```text
+Window: since the live flip, 2026-11-16 13:45 HKT -> [run time HKT]
+Free pool: n=[scored turns]; would_fire=[k] ([k/n]%, 95% Wilson CI [lower, upper]); applied=[count]
+Paid pool: n=[scored turns]; would_fire=[k] ([k/n]%, 95% Wilson CI [lower, upper]); applied=[count]
+Escalations (escalate_applied): [count], reported separately
+Confidence bands: <0.35, 0.35-0.65, 0.65-0.80, >=0.80
+```
+
+Compute each interval from that pool's would-fire count and denominator.
+Exclude replay, reapply, verification and harness rows as described in the
+reporting procedure. The decision log does not provide a failover count;
+do not infer one from escalation or rewrite counts. Do not publish prompt
+excerpts or session identifiers.
+
+**Error-hook safety:** on current hosts the error hook (v1.0.12+, unfixed as
+of v1.0.19) may not see the host's
+request envelope. If it is armed through the older envelope, its override can
+replace the request payload with a model-only object and can apply in shadow
+mode. Do not rely on router-managed auto-switch until a verified fix is
+released. The host's own retry behaviour is separate.
 
 ## What it does
 
@@ -28,8 +89,9 @@ keep the routed model instead of silently reverting. The plugin:
    below), and a turn is never "moved" onto the model it is already on;
 2. asks a vendor classifier (TypeSafe "Jev", a 3–10s bounded call) which pool
    the turn belongs to (routine vs strong) and how confident it is;
-3. in `shadow` mode (default): records the decision and leaves the request
-   untouched; in `live` mode: rewrites the request's model to the tier's rung;
+3. in `shadow` mode (default): normal classification decisions are logged
+   without a rewrite; in `live` mode: the model can be changed to a rung.
+   The separate error-hook exception is described in the safety note;
 4. conversely, when a turn starts on a **mid** rung and the classifier says it
    needs a strong model, the ESCALATION path can rewrite to the provider's
    premium rung — guarded by a credit probe that **fails closed** so an
@@ -47,16 +109,13 @@ One classify per turn → pool + confidence → exactly one tier:
 | mid (stay) | everything else | unchanged — pool=paid below the escalation gate NEVER downgrades |
 
 `flash_gate` defaults to 0.35; the flash rung resolves per provider
-(`rungs.<provider>.flash`, falling back to the flat `flash_model` key) exactly
-like the free rung. With no flash rung configured the band simply stays mid —
-fail-open. Flash never touches the credit probe: it is the stable workhorse
-tier, and host retry/fail-open covers a flash 404. Escalation defaults to the
-0.80 gate (an explicit `escalate_confidence_gate` override still wins), so the
-0.65–0.79 band no longer false-escalates.
+(`rungs.<provider>.flash`, falling back to the flat `flash_model` key) like the
+free rung. With no flash rung configured, this band stays unchanged. Flash
+does not use the credit probe. Escalation uses the 0.80 gate by default; an
+explicit `escalate_confidence_gate` override still wins.
 
-Model rungs come from the KFChow value leaderboard (https://kfchow.com/llm)
-via the bundled resolver script — never hardcoded — because rankings update
-twice daily and free-tier model ids expire silently.
+Model rungs can be derived from the [KFChow value leaderboard](https://kfchow.com/llm-value-leaderboard/?utm_source=github&utm_medium=readme&utm_campaign=router_to_llm)
+with the bundled resolver script. Configure the resolved rungs before use.
 
 ### Source-agnostic ladder (v1.0.7)
 
@@ -74,7 +133,7 @@ rung. Eligibility is **provider match only**; `source_mode` narrows it:
 An unrecognised value falls back to `"allowlist"` (the conservative side: it
 touches fewer turns, never more) and logs one warning per distinct value.
 
-Guards that hold in every mode: a turn already on a free model is **never
+Guards for normal classifier-driven decisions: a turn already on a free model is **never
 rewritten downward** (nothing below the free rung exists) — logged
 `already_free_tier`; a paid-pool verdict below the escalation gate never
 downgrades; and a turn is never moved onto the model it is already on — a
@@ -91,12 +150,10 @@ free source. A paid-pool verdict below the escalation gate still stays put
 (D7). Set `free_default_route_up: false` to restore the pre-v1.0.12
 skip-before-classify behaviour.
 
-**401/404/429 auto-switch (v1.0.12).** If a request on a rung the router chose
-fails with 401, 404 or 429, the plugin arms the *next live rung* for that
-session (30-minute TTL, LRU-bounded) and serves the next request there, so the
-turn is never stopped by a dead free-tier id or a capacity error. The top
-rung and non-router statuses are no-ops. Verified against the live ladder:
-free 429 → flash, flash 401 → mid, premium 429 → no override.
+**401/404/429 error hook (v1.0.12).** The plugin attempts to arm the next
+configured rung after an eligible provider error. See the [error-hook safety
+note](#architecture): current host-envelope and override defects mean this
+path must not be relied on until a fix is verified.
 
 **No egress without a configured rung (v1.0.12).** If no rung resolves for a
 provider, the plugin skips the classifier entirely — **no vendor call and no
@@ -130,17 +187,21 @@ re-application of an earlier decision — the rewrite cannot reappear mid-turn.
 
 ## Safety & privacy (full details in [docs/SAFETY.md](docs/SAFETY.md))
 
-- **Fail-open**: any error/timeout/malformed answer returns `None`; the
-  original request is untouched. The plugin can fail to route; it never fails
-  a turn. With no flash rung configured the flash band stays mid — an absent
-  tier can never break a turn.
-- **Shadow by default**; live requires a deliberate config edit by a human.
+- **Routing fail-open**: a classifier error, timeout or malformed answer
+  returns `None`, leaving the request unchanged. The separate error-hook
+  override has the limitations described in the [safety note](#architecture).
+- **Shadow by default** for normal routing decisions; the error-hook override
+  defect described above can still rewrite an armed request in shadow mode.
 - **Credit probe fails closed**: escalation to a paid premium rung only fires
   when the metered lane answers a live probe; unknown state = no escalation.
   The flash tier never probes and never needs a key.
-- **A rewrite never crosses providers**: rungs resolve per provider.
-- **Local-only telemetry**: decision logs go to `~/.hermes/jev/lane2-live.jsonl`
-  (0600), nothing is uploaded.
+- **A normal routing rewrite stays with the originating provider**: rungs
+  resolve per provider. The error-hook override is an exception to this guard
+  until the defect described above is fixed.
+- **Local decision log**: decision rows go to `~/.hermes/jev/lane2-live.jsonl`
+  and may contain a prompt excerpt. The current code attempts mode 0600 only
+  after writing and does not enforce it. The vendor classifier separately
+  receives the excerpt by default; see the disclosure below.
 - **`send_excerpt` toggle**: the classifier is sent turn shape features
   (counts, flags) plus, by default, a capped 1200-char excerpt of the last
   user message — this is load-bearing (shape-only scoring mislabels hard
@@ -148,31 +209,35 @@ re-application of an earlier decision — the rewrite cannot reappear mid-turn.
   the config to keep task text out of BOTH the vendor call and the log;
   expect reduced routing accuracy.
 - **Optional keys, never forced**: `JEVI_API_KEY` (vendor classifier) and
-  `NOUS_API_KEY` (credit probe) are optional environment variables. Without
-  them the plugin degrades safely — without the Jev key it routes nothing
-  (fail-open); without the Nous key it simply never escalates on metered
-  providers. Keys come from the process environment; the vendored client has
-  one fallback — a plain `~/.hermes/secrets/jev.creds` file **you own** (line
-  1 = key, 0600) — used only when `JEVI_API_KEY` is unset. Nothing is ever
-  read from `.env` files.
+  `NOUS_API_KEY` (credit probe) are optional. Without them the plugin
+  degrades safely — without the Jev key it routes nothing (fail-open);
+  without the Nous key it simply never escalates on metered providers.
+  Keys are read through Hermes' profile secret scope
+  (`agent.secret_scope.get_secret`) by name — set them in your Hermes
+  profile's `.env` (loaded at startup). On cores without the secret-scope
+  module the read falls back to the process environment. The plugin never
+  opens `.env`, `auth.json` or any credential file itself.
 
 ## Install (plugin)
 
-**Option A — from the plugin catalog** (once listed):
+**Option A — from the plugin catalog:**
 
 ```bash
 hermes plugins install kfchow-llm-value-router
 ```
 
-**Option B — manual, from this repo:**
+**Option B — direct from this repository's default branch:**
 
 ```bash
-git clone https://github.com/kfchow-ai/kfchow-llm-value-router.git
-hermes plugins install ./kfchow-llm-value-router
+hermes plugins install kfchow-ai/kfchow-llm-value-router
 ```
 
-Then set the optional keys (either is enough to start; both enable full
-behaviour) and copy the example config:
+This path bypasses the catalogue's reviewed pin and uses the repository's
+current licence and branch tip. Inspect both before installing.
+
+Then set the optional keys and copy the example config. A classifier key is
+needed for routing; the Nous key enables its metered escalation probe.
+From the installed plugin directory:
 
 ```bash
 export JEVI_API_KEY=...    # vendor classifier — omit to run resolver-only
@@ -208,9 +273,10 @@ hermes skills install kfchow-ai/kfchow-llm-value-router/skills/llm-value-leaderb
 
 ## The KFChow value rule
 
-premium = the highest AAII score among the **top-5 by value** on
-https://kfchow.com/llm; mid = the same rule under a **$1.00/Mtok** price
-ceiling, so the rungs are separated by price band rather than hand-picking.
+premium = the highest AAII score among the **top-5 by value** on the
+[KFChow value leaderboard](https://kfchow.com/llm-value-leaderboard/?utm_source=github&utm_medium=readme&utm_campaign=router_to_llm);
+mid = the same rule under a configured price ceiling, so the rungs are
+separated by price band rather than hand-picking.
 The resolver re-derives them from the live feed every run and exits 1 —
 keeping the last good file — whenever the feed cannot be parsed.
 
@@ -238,16 +304,16 @@ Free-period ids expire silently. Never hardcode them — resolve from the
 leaderboard feed on a cadence (it updates twice daily).
 
 **Can I route between different providers in one rewrite?**
-No — never. The request's `base_url`/`api_key` belong to the ORIGINATING
-provider; swapping only the model id sends the wrong id to the wrong
-endpoint. Rungs are resolved per provider and rewrites stay same-provider.
+Normal routing uses the request's originating provider. The error-hook
+override is not provider-bound as of v1.0.19; see the
+[error-hook safety note](#architecture).
 
 ## Files
 
 ```
 ├── plugin.yaml                # manifest (provides_middleware: [llm_request, llm_execution])
 ├── __init__.py                # the middleware (request: classify+rewrite; execution: re-apply)
-├── scripts/jev_client.py      # vendored vendor client (env-first key)
+├── scripts/jev_client.py      # vendored vendor client (secret-scope key)
 ├── scripts/llm-rank-resolver.py  # feed -> rungs resolver
 ├── skills/llm-value-leaderboard-rungs/   # the method as a standalone skill
 ├── examples/lane2_config.example.json   # config template (shadow)
@@ -267,4 +333,9 @@ a key.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MITNC-1.0](LICENSE) — MIT + NO CLAUDE. The MIT grant excludes Anthropic,
+PBC and its tools and models: Section 2 reserves all rights against Excluded
+Parties, including an express machine-readable text-and-data-mining opt-out.
+Earlier archived versions — Zenodo v1.0.3 through v1.0.12 and the
+[v1.0.18 tag](https://github.com/kfchow-ai/kfchow-llm-value-router/tree/v1.0.18)
+— were distributed under MIT and remain so.

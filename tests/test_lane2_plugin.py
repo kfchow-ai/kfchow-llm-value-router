@@ -398,10 +398,11 @@ def test_malformed_config_falls_back_to_safe_defaults(monkeypatch):
     assert cfg["confidence_gate"] == pl.DEFAULT_GATE
 
 
-# --------------------------------------------------------------- env-first key
+# --------------------------------------------------------------- secret-scope key
 
-def test_nous_key_from_env_only(monkeypatch):
-    """V16/V17: the key comes from os.environ, NEVER from ~/.hermes/.env."""
+def test_nous_key_env_fallback_without_scope_module(monkeypatch):
+    """V16/V17 + catalog rule 11: without agent.secret_scope the key falls
+    back to os.environ, and no credential file is ever opened."""
     monkeypatch.setenv("NOUS_API_KEY", "env-resolved-key")
     assert pl._nous_api_key() == "env-resolved-key"
     monkeypatch.delenv("NOUS_API_KEY", raising=False)

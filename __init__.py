@@ -184,7 +184,7 @@ _PANEL_DICT_KEYS = ("rungs",)
 _PLUGIN_CTX = None
 
 # Manifest version (plugin.yaml) — kept in sync by test_version_matches_manifest.
-__version__ = "1.0.18"
+__version__ = "1.0.19"
 
 # PANEL STATUS LINE (v1.0.13). The Desktop settings form has no read-only field
 # type, so the plugin publishes its own status string into its settings store
@@ -353,15 +353,19 @@ def _vendored_client():
 
 
 def _nous_api_key():
-    """The Nous credit-probe key, from the PROCESS ENVIRONMENT only.
+    """The Nous credit-probe key, through the profile secret scope.
 
-    Hermes loads the user's ~/.hermes/.env into the process env at startup, so
-    os.environ.get("NOUS_API_KEY") resolves there; CI users export it manually.
-    This module never opens ~/.hermes/.env itself — reading that file is both
-    unnecessary and unsafe, and install-time scanners treat it as a critical
-    secrets-exposure pattern.
+    Catalog rule 11: declared secrets resolve via agent.secret_scope.get_secret,
+    which honours the active profile and falls through to the process env on
+    single-profile cores (Hermes loads ~/.hermes/.env into the process env at
+    startup); a core without that module (standalone CI) reads os.environ.
+    This module never opens ~/.hermes/.env or any credential file itself.
     """
-    return os.environ.get("NOUS_API_KEY")
+    try:
+        from agent import secret_scope
+        return secret_scope.get_secret("NOUS_API_KEY")
+    except ImportError:
+        return os.environ.get("NOUS_API_KEY")
 
 
 def _nous_base_url():

@@ -1,15 +1,20 @@
 # SAFETY — kfchow-llm-value-router
 
+**Known exception (error hook, v1.0.12+; unfixed as of v1.0.19):** the
+error-hook path below does not meet the shadow, payload-preservation or
+same-provider guarantees stated in this file.
+See the [README safety note](../README.md#architecture) before relying on
+router-managed error recovery. Normal classifier-driven routing and the host's
+own retry path are separate.
+
 This plugin sits in the live request path of an LLM gateway, so its failure
 behaviour is specified exactly, in code, before anything else.
 
 ## Fail-open contract (routing decisions)
 
 Any exception, timeout, malformed config, malformed vendor answer, or missing
-key in the ROUTING path returns `None`, and Hermes proceeds with the ORIGINAL
-request byte-identical. The plugin can fail to route; it must never fail a
-turn. Verified by tests: dead vendor, dead feed, corrupt config, unknown
-provider — the request payload is untouched.
+key in the normal classifier-driven path returns `None`, and Hermes proceeds
+with the original request. The error-hook path has the exception stated above.
 
 Concretely enforced:
 
@@ -36,10 +41,10 @@ Concretely enforced:
 
 ## Shadow-first
 
-The shipped default (manifest `config_schema`, example config, and the
-code-level default in `_load_config()`) is `mode: shadow`. In shadow mode the
-plugin decides and logs but NEVER rewrites a request. Going live is an
-explicit human action: edit the config and set `"mode": "live"`.
+For normal classifier-driven decisions, the shipped default (manifest
+`config_schema`, example config, and the code-level default in `_load_config()`)
+is `mode: shadow`: decisions are logged without rewriting. The error-hook
+exception is documented above.
 
 ## No egress without a ladder (v1.0.12)
 
@@ -52,10 +57,10 @@ box**. Classification only ever happens on an install that has a ladder.
 
 ## Error auto-switch (v1.0.12)
 
-A 401, 404 or 429 from a rung the router chose arms the next live rung for that
-session (30-minute TTL, LRU-bounded); the next request is served there and the
-turn is never stopped. The top rung and non-router statuses are no-ops, and a
-shadow-mode install arms the same override (it is not a rewrite).
+The error hook is intended to arm the next configured rung after an eligible
+401, 404 or 429. Its host-envelope and override defects are described in the
+[README safety note](../README.md#architecture). Do not rely on this path
+until a fix is verified.
 
 ## Credit probe: fail-CLOSED (escalation direction only)
 
@@ -74,17 +79,18 @@ and is FAIL-CLOSED:
 - probe fails or is unknown (no `NOUS_API_KEY`, network down, provider error)
   -> escalation is blocked and the turn keeps the affordable rung.
 
-The key is read from the PROCESS ENVIRONMENT only
-(`os.environ.get("NOUS_API_KEY")` — Hermes loads `~/.hermes/.env` into the
-process env at startup). This code never opens `~/.hermes/.env` or any secrets
-file itself.
+The key is read through Hermes' profile secret scope
+(`agent.secret_scope.get_secret("NOUS_API_KEY")` — catalog rule 11; it
+honours the active profile and falls through to the process env on
+single-profile cores). This code never opens `~/.hermes/.env` or any
+credential file itself.
 
 ## Network calls (complete disclosure)
 
 | Call | When | What is sent | Key |
 |------|------|--------------|-----|
-| `POST https://api.typesafe.ai/v1/systemone` | first provider call of an eligible turn (every turn when routing is enabled) | turn shape features (message/tool counts, char counts, boolean flags) + the capped last-user-message excerpt when `send_excerpt: true` | `JEVI_API_KEY` (env first, then 0600 creds file fallback) |
-| `POST <nous>/v1/chat/completions` with a 2-token ping | escalation candidate on a metered provider, at most every 5 minutes | the literal string `"ping"` | `NOUS_API_KEY` (env only) |
+| `POST https://api.typesafe.ai/v1/systemone` | first provider call of an eligible turn (every turn when routing is enabled) | turn shape features (message/tool counts, char counts, boolean flags) + the capped last-user-message excerpt when `send_excerpt: true` | `JEVI_API_KEY` (Hermes secret scope; process-env fallback on cores without it) |
+| `POST <nous>/v1/chat/completions` with a 2-token ping | escalation candidate on a metered provider, at most every 5 minutes | the literal string `"ping"` | `NOUS_API_KEY` (Hermes secret scope; process-env fallback) |
 | `GET https://kfchow.com/llm-value-leaderboard/feed.xml` | when YOU run `scripts/llm-rank-resolver.py` (or a schedule you set up) | nothing (public feed fetch) | none |
 
 No telemetry, no analytics, no phone-home beyond the calls above.
@@ -93,15 +99,19 @@ No telemetry, no analytics, no phone-home beyond the calls above.
 
 - Its own config file: `~/.hermes/jev/lane2_config.json` (override the
   location by pointing `HERMES_HOME` elsewhere).
-- Environment variables: `NOUS_API_KEY`, `JEVI_API_KEY` (both optional),
-  `HERMES_HOME`, `JEVI_BASE_URL`, `JEVI_MODEL`, `KFCHOW_FEED_URL`,
-  `KFCHOW_RUNGS_OUT`.
+- Credentials: `NOUS_API_KEY`, `JEVI_API_KEY` (both optional) resolve
+  through Hermes' secret scope (`agent.secret_scope.get_secret`) by name.
+- Environment variables: `HERMES_HOME`, `JEVI_BASE_URL`, `JEVI_MODEL`,
+  `KFCHOW_FEED_URL`, `KFCHOW_RUNGS_OUT` (plus the process-env fallback for
+  the two keys on cores without the secret-scope module).
 - The rungs file written by the resolver, if you wire it into the config.
 
 ## Writes
 
-- `~/.hermes/jev/lane2-live.jsonl` — one JSON decision row per eligible turn
-  (permissions 0600). May contain the task excerpt when `send_excerpt: true`.
+- `~/.hermes/jev/lane2-live.jsonl` — one JSON decision row per eligible turn.
+  It may contain a task excerpt when `send_excerpt: true`. The current code
+  attempts to set mode 0600 after writing; creation and chmod failures are
+  not enforced.
 - `~/.hermes/jev/llm_rungs.json` — written by `scripts/llm-rank-resolver.py`
   when you run it (not by the middleware).
 
@@ -120,7 +130,8 @@ text ever leaves the machine or reaches the log file.
 
 ## What it never does
 
-- Never rewrites a request in shadow mode (default).
+- Normal classifier-driven decisions do not rewrite a request in shadow mode;
+  the error-hook override is an exception noted above.
 - Never re-classifies a follow-up call: each turn is classified once and
   the stored decision (including "no rewrite") is re-applied on later
   calls of the same turn.
@@ -128,16 +139,15 @@ text ever leaves the machine or reaches the log file.
   per-request kill-switch flag (v1.0.8): the flag is re-read from the
   payload on every callback, so a flagged request — even mid-turn — is
   never rewritten, never classified and never probes credits.
-- Never sends a rewrite to a different provider than the request came from.
-- Never rewrites a turn that is already on a free model (`:free`, `free`,
-  `space-bunny`), in any `source_mode`.
-- Never rewrites a turn onto the model it is already on (identity guard,
-  case-insensitive and vendor-prefix tolerant): a premium-default turn is
-  never "escalated" to itself and never spends a credit probe doing so; it is
-  logged `already_on_target`.
+- Normal classifier-driven rewrites stay with the originating provider;
+  the error-hook override is an exception noted above.
+- Normal routing does not move a free-source turn downward and avoids routing
+  onto the current model. An eligible free-source turn may still route up.
 - Never downgrades a paid-pool verdict: below the escalation gate a paid
   turn stays mid; only free-pool turns drop to the flash band.
-- Never reads `~/.hermes/.env` or any secrets file directly.
-- Never logs or transmits the API key values.
+- Never reads `~/.hermes/.env`, `auth.json` or any credential file directly
+  (catalog rule 11); keys resolve through Hermes' secret scope by name.
+- API keys are sent to their respective services for authentication; they are
+  not intentionally written to the decision log.
 - Never overwrites the last-good rungs file on a failed feed parse
   (exit 1 keeps the previous file).
